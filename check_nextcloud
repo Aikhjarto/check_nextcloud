@@ -10,6 +10,7 @@ import base64
 import fcntl
 import json
 import os
+import re
 import socket
 import ssl
 import stat
@@ -18,6 +19,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 OK = 0
 WARNING = 1
@@ -26,12 +28,16 @@ UNKNOWN = 3
 
 STATE_TEXT = {OK: "OK", WARNING: "WARNING", CRITICAL: "CRITICAL", UNKNOWN: "UNKNOWN"}
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 DEFAULT_PORT = 443
 DEFAULT_USER = "admin"
 DEFAULT_TIMEOUT = 10
 
 SERVERINFO_PATH = "/ocs/v2.php/apps/serverinfo/api/v1/info"
+SETUPCHECK_PATH = "/index.php/settings/setupcheck"
+DEFAULT_RELEASES_URL = "https://api.github.com/repos/nextcloud/server/releases?per_page=50"
+CRON_CHECKS = ("OCA\\Settings\\SetupChecks\\CronInfo", "OCA\\Settings\\SetupChecks\\CronErrors")
+SEVERITY_STATE = {"success": OK, "info": OK, "warning": WARNING, "error": CRITICAL}
 
 
 class PluginError(Exception):
@@ -441,6 +447,148 @@ def check_apps(args):
     return state, message, perf
 
 
+def setup_checks(args):
+    """The administration overview checks as [(category, class, severity, description)]."""
+    answer, _ = http_get(args, SETUPCHECK_PATH, authenticate=True)
+    if not isinstance(answer, dict):
+        raise PluginError(UNKNOWN, "unexpected answer from the setup checks")
+    checks = []
+    for category, group in answer.items():
+        if not isinstance(group, dict):
+            continue
+        for name, result in group.items():
+            checks.append((category, name, result.get("severity", "info"), " ".join((result.get("description") or "").split())))
+    if not checks:
+        raise PluginError(UNKNOWN, "the setup checks returned nothing")
+    return checks
+
+
+def short_name(name):
+    return name.rsplit("\\", 1)[-1]
+
+
+def check_setup(args):
+    ignore = [re.compile(pattern) for pattern in args.ignore or []]
+    counts = {"error": 0, "warning": 0, "info": 0}
+    problems = {"error": [], "warning": []}
+    ignored = 0
+    for _, name, severity, _ in setup_checks(args):
+        if severity not in counts:
+            continue
+        if severity != "info" and any(pattern.search(name) for pattern in ignore):
+            ignored += 1
+            continue
+        counts[severity] += 1
+        if severity in problems:
+            problems[severity].append(short_name(name))
+
+    state = OK
+    if args.warning and args.warning.breached(counts["warning"]):
+        state = WARNING
+    if args.critical and args.critical.breached(counts["error"]):
+        state = CRITICAL
+
+    parts = []
+    for severity in ("error", "warning"):
+        if counts[severity]:
+            parts.append("%d %s%s: %s" % (counts[severity], severity, "" if counts[severity] == 1 else "s",
+                                          ", ".join(sorted(problems[severity]))))
+    message = "; ".join(parts) if parts else "the setup checks report no errors and no warnings"
+    if ignored:
+        message += " (%d ignored)" % ignored
+    perf = [
+        perfdata("errors", counts["error"], "", None, args.critical, 0),
+        perfdata("warnings", counts["warning"], "", args.warning, None, 0),
+        perfdata("infos", counts["info"], "", None, None, 0),
+    ]
+    return state, message, perf
+
+
+def check_cron(args):
+    found = {name: (severity, text) for _, name, severity, text in setup_checks(args) if name in CRON_CHECKS}
+    missing = [short_name(name) for name in CRON_CHECKS if name not in found]
+    if missing:
+        raise PluginError(UNKNOWN, "setup check missing in the answer: %s" % ", ".join(missing))
+    state = OK
+    for severity, _ in found.values():
+        state = max(state, SEVERITY_STATE.get(severity, UNKNOWN))
+    texts = [text for severity, text in (found[name] for name in CRON_CHECKS) if text]
+    return state, " ".join(texts) or "background jobs run", []
+
+
+def parse_release(text):
+    match = re.match(r"\s*v?(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def fetch_releases(args):
+    """Published releases of Nextcloud server as [(version tuple, date)], newest first, no pre-releases."""
+    request = urllib.request.Request(args.releases_url, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "check_nextcloud/%s" % VERSION})
+    try:
+        with urllib.request.urlopen(request, timeout=args.timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raise PluginError(UNKNOWN, "release list: HTTP %d%s" % (
+            err.code, " (rate limit of the API?)" if err.code in (403, 429) else ""))
+    except urllib.error.URLError as err:
+        raise PluginError(UNKNOWN, "cannot reach %s: %s" % (args.releases_url, err.reason))
+    except socket.timeout:
+        raise PluginError(UNKNOWN, "timeout while reading %s" % args.releases_url)
+    except (UnicodeDecodeError, ValueError):
+        raise PluginError(UNKNOWN, "no valid JSON returned by %s" % args.releases_url)
+    if not isinstance(data, list):
+        raise PluginError(UNKNOWN, "unexpected answer from %s" % args.releases_url)
+    releases = []
+    for item in data:
+        tag = item.get("tag_name") or ""
+        version = parse_release(tag)
+        if item.get("draft") or item.get("prerelease") or version is None or re.search(r"(?i)(alpha|beta|rc)\d*$", tag):
+            continue
+        try:
+            date = datetime.fromisoformat(item["published_at"].replace("Z", "+00:00"))
+        except (KeyError, AttributeError, ValueError):
+            date = None
+        releases.append((version, date))
+    if not releases:
+        raise PluginError(UNKNOWN, "no release found in the answer of %s" % args.releases_url)
+    return releases
+
+
+def check_version(args):
+    status, _ = http_get(args, "/status.php")
+    text = status.get("versionstring") or ""
+    installed = parse_release(text)
+    if installed is None:
+        raise PluginError(UNKNOWN, "cannot read the version from status.php")
+    now = datetime.now(timezone.utc)
+    releases = fetch_releases(args)
+    newer = sorted((r for r in releases if r[0][0] == installed[0] and r[0] > installed))
+    newer_major = sorted(r[0] for r in releases if r[0][0] > installed[0])
+    note = ""
+    if newer_major:
+        note = "; a new major version is available: %d" % newer_major[-1][0]
+
+    behind = len(newer)
+    age = max(0, (now - newer[0][1]).days) if newer and newer[0][1] else 0
+    perf = [perfdata("releases_behind", behind, "", args.warning, args.critical, 0),
+            perfdata("days_behind", age, "", None, None, 0)]
+    if not newer:
+        state = WARNING if (newer_major and args.warn_new_major) else OK
+        return state, "Nextcloud %s is the latest %d.x release%s" % (text, installed[0], note), perf
+
+    state = evaluate(args, behind)
+    reasons = []
+    if args.critical_days is not None and age >= args.critical_days:
+        state = CRITICAL
+        reasons.append("waiting for %d days" % age)
+    message = "Nextcloud %s is installed, %s is available" % (text, ".".join(map(str, newer[-1][0])))
+    if behind > 1:
+        message += " (%d releases behind)" % behind
+    message += ": " + ", ".join(reasons) if reasons else " (released %d days ago)" % age
+    return state, message + note, perf
+
+
 USER_PATH = "/ocs/v2.php/cloud/user?format=json"
 ROTATE_PATH = "/ocs/v2.php/core/apppassword/rotate?format=json"
 
@@ -495,6 +643,10 @@ MODES = {
     "storage": (check_storage, "report files, users, storages and database size", float, None, None),
     "users": (check_users, "report the number of active users", float, None, None),
     "apps": (check_apps, "check for available app updates", float, "0", None),
+    "version": (check_version, "check whether a newer Nextcloud release of the installed major version exists",
+                float, "0", None),
+    "cron": (check_cron, "check that the background jobs (cron) ran recently and without errors", float, None, None),
+    "setup": (check_setup, "evaluate the administration overview (security and setup checks)", float, "0", "0"),
 }
 
 
@@ -533,6 +685,7 @@ def build_parser():
     check.add_argument("-c", "--critical", help="critical threshold as a range")
 
     subparsers = parser.add_subparsers(dest="mode", required=True, metavar="MODE")
+    modes = {}
     for name, (_, description, _, warning, critical) in sorted(MODES.items()):
         defaults = []
         if warning:
@@ -542,7 +695,18 @@ def build_parser():
         help_text = description
         if defaults:
             help_text += " (defaults to %s)" % " ".join(defaults)
-        subparsers.add_parser(name, parents=[connection, check], help=help_text, description=help_text)
+        modes[name] = subparsers.add_parser(name, parents=[connection, check], help=help_text,
+                                            description=help_text)
+
+    modes["setup"].add_argument("--ignore", action="append", metavar="REGEX",
+                                help="ignore errors and warnings of setup checks whose class name matches this "
+                                     "expression, for example WellKnownUrls (repeatable)")
+    modes["version"].add_argument("-d", "--critical-days", type=int, metavar="DAYS",
+                                  help="CRITICAL when the oldest available update is this many days old")
+    modes["version"].add_argument("-n", "--warn-new-major", action="store_true",
+                                  help="WARNING when a newer major version exists although the installed one is current")
+    modes["version"].add_argument("--releases-url", default=DEFAULT_RELEASES_URL, metavar="URL",
+                                  help="list of releases in the GitHub API format")
 
     help_text = "rotate the app password and store the new one"
     rotation = subparsers.add_parser("rotate", parents=[connection], help=help_text, description=help_text)

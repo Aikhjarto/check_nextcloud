@@ -11,7 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PLUGIN = os.path.join(ROOT, "check_nextcloud")
 COMPLETION = os.path.join(ROOT, "completions", "check_nextcloud")
-MODES = ("apps", "cpu", "freespace", "health", "memory", "storage", "users", "rotate")
+MODES = ("apps", "cpu", "cron", "freespace", "health", "memory", "setup", "storage", "users", "version", "rotate")
 
 
 def complete(*words, command="check_nextcloud", cwd=None):

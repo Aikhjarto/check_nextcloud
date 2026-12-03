@@ -40,13 +40,24 @@ _check_nextcloud()
     local options
     case $mode in
         '')
-            options='-h --help -V --version apps cpu freespace health memory storage users
+            options='-h --help -V --version apps cpu freespace health memory setup storage users version cron
                 rotate'
             ;;
-        apps | cpu | freespace | health | memory | storage | users)
+        apps | cpu | cron | freespace | health | memory | storage | users)
             options='-h --help -H --hostname -p --port -S --ssl --no-ssl -k --insecure
                 -t --timeout -u --username -P --password -f --password-file
                 -w --warning -c --critical'
+            ;;
+        setup)
+            options='-h --help -H --hostname -p --port -S --ssl --no-ssl -k --insecure
+                -t --timeout -u --username -P --password -f --password-file
+                -w --warning -c --critical --ignore'
+            ;;
+        version)
+            options='-h --help -H --hostname -p --port -S --ssl --no-ssl -k --insecure
+                -t --timeout -u --username -P --password -f --password-file
+                -w --warning -c --critical -d --critical-days -n --warn-new-major
+                --releases-url'
             ;;
         rotate)
             options='-h --help -H --hostname -p --port -S --ssl --no-ssl -k --insecure

@@ -2,7 +2,9 @@
 
 A Nagios/Icinga plugin for [Nextcloud](https://nextcloud.com/), written in
 Python 3 with the standard library only. `health` reads the unauthenticated
-`status.php`; every other mode reads the REST API of the **serverinfo** app,
+`status.php`; `version` reads it too and compares it with the releases on
+GitHub; `cron` and `setup` read the administration overview of the logged-in
+administrator; every other mode reads the REST API of the **serverinfo** app,
 which ships with Nextcloud and has to be enabled.
 
 | Mode | Answers | Default thresholds |
@@ -14,6 +16,9 @@ which ships with Nextcloud and has to be enabled.
 | `storage` | How many files, users and storages, and how big is the database? | none |
 | `users` | How many users were active recently? | none |
 | `apps` | How many apps have an update available? | `-w 0` |
+| `version` | Is a newer release of the installed major version available? | `-w 0` |
+| `cron` | Did the background jobs run recently and without errors? | none |
+| `setup` | What do the security and setup checks of the administration overview report? | `-w 0 -c 0` |
 
 `rotate` is not a check: it replaces the app password, see
 [App password rotation](#app-password-rotation).
@@ -99,6 +104,34 @@ How the rotation stays safe:
 `rotate` exits `0` when it rotated, `2` when the outcome is uncertain or the
 new app password does not work, and `3` when nothing was rotated (rejected app
 password, missing permission, unwritable directory, another rotation running).
+
+## Version, cron and setup checks
+
+`version` compares the version from `status.php` with the releases of
+`nextcloud/server` on GitHub (pre-releases and release candidates are
+ignored). A newer release of the installed major version is a WARNING
+(`releases_behind` with `-w`); `-d DAYS` makes it CRITICAL once the oldest
+available update has been out that long. A newer major version (35 while 34
+is installed) is only mentioned, unless `-n` is given. GitHub allows 60
+requests per hour per address, so check every few hours.
+
+`cron` reports the setup checks `CronInfo` and `CronErrors`: no background job
+ran in the last hour, or the last one failed.
+
+`setup` evaluates every check of **Administration settings → Overview**:
+errors are counted against `-c`, warnings against `-w` (both default to 0,
+informational results are only counted). Some of them request the server's
+own public address from the server itself and fail behind a reverse proxy or
+on a non-standard port. Switch those off with `--ignore REGEX`, which matches
+the class name of the check and may be repeated:
+
+```sh
+check_nextcloud setup -H cloud.example.com -f /etc/icinga2/nextcloud.secret \
+    --ignore WellKnownUrls --ignore SecurityHeaders
+```
+
+The checks are the ones Nextcloud itself runs, so the list differs between
+versions; the names of failed checks are in the output.
 
 ## Thresholds
 
